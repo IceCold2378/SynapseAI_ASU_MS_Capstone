@@ -97,6 +97,26 @@ const getCenterNodeId = (nodes = []) => {
   return (disease || nodes[0]).id
 }
 
+const formatNodeLabel = (node) => {
+  const label = node?.label || ''
+  if (!label) return ''
+
+  if (node.type === 'Disease') {
+    return label.length > 24 ? label.slice(0, 22).trim() + '…' : label
+  }
+
+  if (node.type === 'Precaution') {
+    // Keep precaution labels concise to prevent crowded canvas text
+    return label.length > 20 ? label.slice(0, 18).trim() + '…' : label
+  }
+
+  if (node.type === 'Symptom' || node.type === 'Drug' || node.type === 'Condition') {
+    return label.length > 22 ? label.slice(0, 20).trim() + '…' : label
+  }
+
+  return label.length > 22 ? label.slice(0, 20).trim() + '…' : label
+}
+
 function KnowledgeGraphPanel({
   syncedSearchTerm = '',
   patientId = null,
@@ -115,8 +135,9 @@ function KnowledgeGraphPanel({
   const [selectedNode, setSelectedNode] = useState(null)
   const [hoveredNode, setHoveredNode] = useState(null)
   const graphRef = useRef()
-  const canvasWrapRef = useRef()
   const fitTimerRef = useRef(null)
+  const requestIdRef = useRef(0)
+  const loadedKeyRef = useRef('')
   const [dimensions, setDimensions] = useState({ width: 0, height: 0 })
   const syncedTerms = useMemo(() => extractGraphTerms(syncedSearchTerm), [syncedSearchTerm])
 
@@ -126,8 +147,7 @@ function KnowledgeGraphPanel({
     }
 
     fitTimerRef.current = window.setTimeout(() => {
-      if (!graphRef.current || graphData.nodes.length === 0) return
-      if (!dimensions.width || !dimensions.height) return
+      if (!graphRef.current || !dimensions.width || !dimensions.height) return
 
       const bbox = graphRef.current.getGraphBbox?.()
       if (!bbox) return
@@ -139,7 +159,6 @@ function KnowledgeGraphPanel({
       const centerX = (x0 + x1) / 2
       const centerY = (y0 + y1) / 2
 
-      // More conservative fit so the whole graph is visible at first glance.
       const minDim = Math.min(dimensions.width, dimensions.height)
       const padding = isExpanded
         ? Math.max(84, minDim * 0.11)
@@ -152,32 +171,48 @@ function KnowledgeGraphPanel({
       const boundedScale = Math.max(GRAPH_ZOOM_LIMITS.min, Math.min(1.15, fitScale))
 
       graphRef.current.centerAt(centerX, centerY, 0)
-      graphRef.current.zoom(boundedScale, 420)
+      graphRef.current.zoom(boundedScale, 360)
     }, delay)
-  }, [dimensions.width, dimensions.height, isExpanded, graphData.nodes.length])
+  }, [dimensions.width, dimensions.height, isExpanded])
 
-  // Observe the actual canvas area so the graph uses the full remaining space.
-  useEffect(() => {
-    if (!canvasWrapRef.current) return
-    // Measure immediately on mount so the first render uses correct dimensions
-    const rect = canvasWrapRef.current.getBoundingClientRect()
-    if (rect.width > 0 && rect.height > 0) {
-      setDimensions({
-        width: Math.max(rect.width, 260),
-        height: Math.max(rect.height, 320)
-      })
+  const observerRef = useRef(null)
+
+  const canvasWrapRefCallback = useCallback((node) => {
+    if (observerRef.current) {
+      observerRef.current.disconnect()
+      observerRef.current = null
     }
-    const observer = new ResizeObserver((entries) => {
-      for (const entry of entries) {
+
+    if (node) {
+      const rect = node.getBoundingClientRect()
+      if (rect.width > 0 && rect.height > 0) {
         setDimensions({
-          width: Math.max(entry.contentRect.width, 260),
-          height: Math.max(entry.contentRect.height, 320)
+          width: Math.max(rect.width, 260),
+          height: Math.max(rect.height, 320)
         })
       }
-    })
-    observer.observe(canvasWrapRef.current)
-    return () => observer.disconnect()
-  }, [graphData.nodes.length])
+      const observer = new ResizeObserver((entries) => {
+        for (const entry of entries) {
+          const w = entry.contentRect?.width || entry.target.clientWidth || 260
+          const h = entry.contentRect?.height || entry.target.clientHeight || 320
+          setDimensions({
+            width: Math.max(w, 260),
+            height: Math.max(h, 320)
+          })
+        }
+      })
+      observer.observe(node)
+      observerRef.current = observer
+    }
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      if (observerRef.current) {
+        observerRef.current.disconnect()
+      }
+    }
+  }, [])
 
   useEffect(() => {
     return () => {
@@ -190,6 +225,12 @@ function KnowledgeGraphPanel({
   const fetchGraph = useCallback(async (term, activePatientId = patientId) => {
     if (!term || term.trim().length < 2) return
 
+    const cacheKey = `${term.trim().toLowerCase()}::${activePatientId || ''}`
+    if (loadedKeyRef.current === cacheKey && graphData.nodes.length > 0) {
+      return
+    }
+
+    const reqId = ++requestIdRef.current
     setIsLoading(true)
     setError(null)
     setSelectedNode(null)
@@ -200,20 +241,24 @@ function KnowledgeGraphPanel({
         params.set('patient_id', activePatientId)
       }
       const res = await fetch(`${API_BASE}/graph?${params.toString()}`)
+      if (reqId !== requestIdRef.current) return
       if (!res.ok) throw new Error('Failed to fetch graph data')
       const data = await res.json()
+      if (reqId !== requestIdRef.current) return
 
       if (data.error) {
         setError(data.error)
         setGraphData({ nodes: [], links: [] })
         setStats(null)
+        loadedKeyRef.current = ''
         return
       }
 
-      if (data.nodes.length === 0) {
+      if (!data.nodes || data.nodes.length === 0) {
         setError(`No results found for "${term}"`)
         setGraphData({ nodes: [], links: [] })
         setStats(null)
+        loadedKeyRef.current = ''
         return
       }
 
@@ -228,20 +273,17 @@ function KnowledgeGraphPanel({
         width: e.width || 1,
       }))
 
-      // Enrich nodes and seed a centered radial layout for consistent first render.
+      // Radial star layout with generous radius to prevent crowding
       const centerNodeId = getCenterNodeId(data.nodes)
       const peripheralCount = Math.max(data.nodes.length - 1, 1)
       let peripheralIndex = 0
-      const ringRadius = Math.max(140, Math.min(240, 80 + peripheralCount * 11))
+      const ringRadius = Math.max(160, Math.min(270, 95 + peripheralCount * 13))
 
       const nodes = data.nodes.map((n) => {
         const isCenter = n.id === centerNodeId
-        let x
-        let y
-        if (isCenter) {
-          x = 0
-          y = 0
-        } else {
+        let x = 0
+        let y = 0
+        if (!isCenter) {
           const theta = (2 * Math.PI * peripheralIndex) / peripheralCount
           x = Math.cos(theta) * ringRadius
           y = Math.sin(theta) * ringRadius
@@ -254,22 +296,27 @@ function KnowledgeGraphPanel({
           y,
           val: n.size || 20,
           nodeColor: n.color || NODE_COLORS[n.type] || '#888',
-          // Keep disease anchored at center to match expected star layout.
           fx: isCenter ? 0 : undefined,
           fy: isCenter ? 0 : undefined,
         }
       })
 
+      loadedKeyRef.current = cacheKey
       setGraphData({ nodes, links })
       setStats(data.stats || null)
-      queueGraphFit(280)
+      queueGraphFit(220)
     } catch (err) {
-      setError(err.message)
+      if (reqId === requestIdRef.current) {
+        setError(err.message)
+      }
     } finally {
-      setIsLoading(false)
+      if (reqId === requestIdRef.current) {
+        setIsLoading(false)
+      }
     }
-  }, [patientId, queueGraphFit])
+  }, [patientId, graphData.nodes.length, queueGraphFit])
 
+  // Sync terms whenever syncedTerms or patientId changes
   useEffect(() => {
     setManualOverride(false)
     setManualSearchTerm('')
@@ -277,48 +324,36 @@ function KnowledgeGraphPanel({
     setActiveSyncedTerm(syncedTerms[0] || '')
   }, [patientId, syncedTerms])
 
-  useEffect(() => {
-    if (!syncedTerms.length) {
-      setActiveSyncedTerm('')
-      return
-    }
-
-    setActiveSyncedTerm(prev => (
-      prev && syncedTerms.includes(prev) ? prev : syncedTerms[0]
-    ))
-  }, [syncedTerms])
-
+  // Fetch graph when active term changes
   useEffect(() => {
     const activeTerm = (manualOverride ? manualSearchTerm : activeSyncedTerm || '').trim()
     if (activeTerm.length < 2) {
-      setGraphData({ nodes: [], links: [] })
-      setStats(null)
-      setError(null)
-      setSelectedNode(null)
+      if (!patientId) {
+        setGraphData({ nodes: [], links: [] })
+        setStats(null)
+        setError(null)
+        setSelectedNode(null)
+        loadedKeyRef.current = ''
+      }
       return
     }
     fetchGraph(activeTerm, patientId)
   }, [fetchGraph, manualOverride, manualSearchTerm, activeSyncedTerm, patientId])
 
-  // Configure d3 forces — center pulls the graph to the middle of the canvas
+  // Configure d3 forces with strong repulsion for spacious, readable layouts
   useEffect(() => {
     if (graphRef.current) {
-      graphRef.current.d3Force('charge')?.strength(-320)
-      graphRef.current.d3Force('link')?.distance(90)
+      graphRef.current.d3Force('charge')?.strength(-580)
+      graphRef.current.d3Force('link')?.distance(120)
       graphRef.current.d3Force('center')?.x(0)
       graphRef.current.d3Force('center')?.y(0)
     }
-  }, [graphData])
+  }, [graphData.nodes.length])
 
+  // Refit when the detail sidebar opens/closes
   useEffect(() => {
     if (!graphData.nodes.length) return
-    queueGraphFit(160)
-  }, [dimensions.width, dimensions.height, graphData.nodes.length, isExpanded, queueGraphFit])
-
-  // Refit when the detail sidebar opens/closes (canvas width changes)
-  useEffect(() => {
-    if (!graphData.nodes.length) return
-    queueGraphFit(200)
+    queueGraphFit(180)
   }, [selectedNode, graphData.nodes.length, queueGraphFit])
 
   useEffect(() => {
@@ -363,24 +398,23 @@ function KnowledgeGraphPanel({
     graphRef.current.zoom(boundedZoom, 180)
   }, [])
 
-  // Custom node rendering
+  // Custom node rendering with clean, reduced font sizes and compact pills
   const nodeCanvasObject = useCallback((node, ctx, globalScale) => {
-    // Guard: skip if node hasn't been positioned by the simulation yet
     if (!Number.isFinite(node.x) || !Number.isFinite(node.y)) return
 
-    const label = node.label || ''
-    const nodeRadius = Math.sqrt(node.val) * 1.5
+    const nodeRadius = Math.sqrt(node.val) * 1.4
     const isSelected = selectedNode?.id === node.id
     const isHovered = hoveredNode === node.id
     const isDiseaseNode = node.type === 'Disease'
+    const isPrecaution = node.type === 'Precaution'
 
-    // Glow effect for disease node
+    // Glow effect for disease center node
     if (isDiseaseNode) {
-      const gradient = ctx.createRadialGradient(node.x, node.y, nodeRadius, node.x, node.y, nodeRadius * 2.5)
-      gradient.addColorStop(0, 'rgba(255, 75, 75, 0.3)')
+      const gradient = ctx.createRadialGradient(node.x, node.y, nodeRadius, node.x, node.y, nodeRadius * 2.4)
+      gradient.addColorStop(0, 'rgba(255, 75, 75, 0.28)')
       gradient.addColorStop(1, 'rgba(255, 75, 75, 0)')
       ctx.beginPath()
-      ctx.arc(node.x, node.y, nodeRadius * 2.5, 0, 2 * Math.PI)
+      ctx.arc(node.x, node.y, nodeRadius * 2.4, 0, 2 * Math.PI)
       ctx.fillStyle = gradient
       ctx.fill()
     }
@@ -393,39 +427,51 @@ function KnowledgeGraphPanel({
 
     // Selection / hover ring
     if (isSelected || isHovered) {
-      ctx.strokeStyle = isSelected ? '#fff' : 'rgba(255,255,255,0.5)'
-      ctx.lineWidth = (isSelected ? 3 : 2) / globalScale
+      ctx.strokeStyle = isSelected ? '#ffffff' : 'rgba(255,255,255,0.6)'
+      ctx.lineWidth = (isSelected ? 2.5 : 1.5) / globalScale
       ctx.stroke()
     }
 
-    // Label
+    // Scaled font sizes:
+    // Disease: 10.5px, Precaution: 7.8px (reduced), Symptom/Drug: 8.5px
     const fontSize = isDiseaseNode
-      ? Math.max(14 / globalScale, 5)
-      : Math.max(11 / globalScale, 3)
+      ? Math.max(10.5 / globalScale, 4.2)
+      : isPrecaution
+        ? Math.max(7.8 / globalScale, 2.4)
+        : Math.max(8.5 / globalScale, 2.8)
 
-    ctx.font = `${isDiseaseNode ? 'bold ' : ''}${fontSize}px 'Inter', 'Segoe UI', sans-serif`
+    ctx.font = `${isDiseaseNode ? 'bold ' : ''}${fontSize}px 'Inter', 'Segoe UI', -apple-system, sans-serif`
     ctx.textAlign = 'center'
     ctx.textBaseline = 'middle'
 
-    if (globalScale > 0.4) {
-      const displayLabel = isDiseaseNode ? label.toUpperCase() : label
+    if (globalScale > 0.35) {
+      const rawShortLabel = formatNodeLabel(node)
+      const displayLabel = isDiseaseNode ? rawShortLabel.toUpperCase() : rawShortLabel
       const textWidth = ctx.measureText(displayLabel).width
-      const pad = 3 / globalScale
-      const textY = node.y + nodeRadius + fontSize / 2 + 4 / globalScale
+      const padX = 2.8 / globalScale
+      const padY = 1.4 / globalScale
+      const textY = node.y + nodeRadius + fontSize / 2 + 3 / globalScale
 
-      // Text background
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.92)'
+      // Pill background
+      ctx.fillStyle = isDiseaseNode
+        ? 'rgba(255, 255, 255, 0.95)'
+        : 'rgba(255, 255, 255, 0.90)'
       ctx.beginPath()
-      const bgRadius = 3 / globalScale
-      const bgX = node.x - textWidth / 2 - pad
-      const bgY = textY - fontSize / 2 - pad
-      const bgW = textWidth + pad * 2
-      const bgH = fontSize + pad * 2
+      const bgRadius = 2.5 / globalScale
+      const bgX = node.x - textWidth / 2 - padX
+      const bgY = textY - fontSize / 2 - padY
+      const bgW = textWidth + padX * 2
+      const bgH = fontSize + padY * 2
       ctx.roundRect(bgX, bgY, bgW, bgH, bgRadius)
       ctx.fill()
 
+      // Subtle pill border
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.08)'
+      ctx.lineWidth = 0.5 / globalScale
+      ctx.stroke()
+
       // Text
-      ctx.fillStyle = isDiseaseNode ? '#1a1a1a' : '#4a4a4a'
+      ctx.fillStyle = isDiseaseNode ? '#111827' : isPrecaution ? '#374151' : '#1f2937'
       ctx.fillText(displayLabel, node.x, textY)
     }
   }, [selectedNode, hoveredNode])
@@ -610,7 +656,7 @@ function KnowledgeGraphPanel({
         {/* Graph + optional detail sidebar */}
         {hasData && (
           <div className={`graph-content-area ${isExpanded ? 'graph-content-area--expanded' : ''}`}>
-            <div className="graph-canvas-wrap" ref={canvasWrapRef}>
+            <div className="graph-canvas-wrap" ref={canvasWrapRefCallback}>
               <div className="graph-canvas-controls">
                 <button
                   type="button"

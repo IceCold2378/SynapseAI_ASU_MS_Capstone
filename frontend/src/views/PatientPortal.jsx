@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from 'react'
+import { useState, useRef, useEffect, useCallback } from 'react'
 import {
     Heart, Thermometer, Wind, Droplets, Activity,
     Pill, Stethoscope, Send, Loader2, Image as ImageIcon,
@@ -329,6 +329,7 @@ function getCareStepMeta(step, index) {
 export default function PatientPortal() {
     const [selectedPatient, setSelectedPatient] = useState('')
     const [patientData, setPatientData] = useState(null)
+    const [patientsList, setPatientsList] = useState([])
     const [loading, setLoading] = useState(false)
     const [patientSummary, setPatientSummary] = useState(null)
     const [summaryLoading, setSummaryLoading] = useState(false)
@@ -359,6 +360,23 @@ export default function PatientPortal() {
     const [interactionResult, setInteractionResult] = useState(null)
     const summaryRequestRef = useRef(0)
     const attachmentInputRef = useRef(null)
+
+    // Load patients list dynamically
+    const fetchPatientsList = useCallback(async () => {
+        try {
+            const res = await fetch(`${API_BASE}/patients`)
+            if (res.ok) {
+                const data = await res.json()
+                if (Array.isArray(data.patients) && data.patients.length > 0) {
+                    setPatientsList(data.patients)
+                }
+            }
+        } catch (err) {
+            console.error('Failed to load patients list:', err)
+        }
+    }, [])
+
+    useEffect(() => { fetchPatientsList() }, [fetchPatientsList])
 
     useEffect(() => {
         chatEndRef.current?.scrollIntoView({ behavior: 'smooth' })
@@ -803,7 +821,12 @@ export default function PatientPortal() {
                             onChange={e => { setSelectedPatient(e.target.value); loadPatient(e.target.value) }}
                         >
                             <option value="">Select your profile…</option>
-                            {SAMPLE_PATIENTS.map(p => <option key={p} value={p}>Patient {p}</option>)}
+                            {(patientsList.length > 0
+                                ? patientsList
+                                : SAMPLE_PATIENTS.map(p => ({ patient_id: p, label: `Patient ${p}` }))
+                            ).map(p => (
+                                <option key={p.patient_id} value={p.patient_id}>{p.label}</option>
+                            ))}
                         </select>
                         <div className="pp-settings">
                             <button

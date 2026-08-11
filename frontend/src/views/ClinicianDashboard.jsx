@@ -147,6 +147,7 @@ export default function ClinicianDashboard() {
     // Term highlighter toggle
     const [highlighterOn, setHighlighterOn] = useState(true)
     const [systemStatusOpen, setSystemStatusOpen] = useState(false)
+    const [patientsList, setPatientsList] = useState([])
 
     // Settings drawer
     const [settingsOpen, setSettingsOpen] = useState(false)
@@ -156,6 +157,23 @@ export default function ClinicianDashboard() {
     const fileInputRef = useRef(null)
     const uploadPromiseRef = useRef(null)
     const textareaRef = useRef(null)
+
+    // ── Load patients list dynamically ───────────────────────────────
+    const fetchPatientsList = useCallback(async () => {
+        try {
+            const res = await fetch(`${API_BASE}/patients`)
+            if (res.ok) {
+                const data = await res.json()
+                if (Array.isArray(data.patients) && data.patients.length > 0) {
+                    setPatientsList(data.patients)
+                }
+            }
+        } catch (err) {
+            console.error('Failed to load patients list:', err)
+        }
+    }, [])
+
+    useEffect(() => { fetchPatientsList() }, [fetchPatientsList])
 
     // ── Load sessions ────────────────────────────────────────────────
     const fetchSessions = useCallback(async () => {
@@ -184,8 +202,11 @@ export default function ClinicianDashboard() {
         }
     }, [input])
 
+    const patientRequestRef = useRef(0)
+
     // ── Patient Loading ──────────────────────────────────────────────
     const loadPatient = async (patId) => {
+        const reqId = ++patientRequestRef.current
         setGraphContext(null)
         setDrugAlerts([])
         setPatientData(null)
@@ -201,27 +222,37 @@ export default function ClinicianDashboard() {
                 fetch(`${API_BASE}/patient/${patId}`),
                 fetch(`${API_BASE}/patient/${patId}/attachments`),
             ])
+            if (reqId !== patientRequestRef.current) return
             if (!patientRes.ok) {
                 throw new Error(await readApiError(patientRes, 'Failed to load patient data.'))
             }
             const data = await patientRes.json()
+            if (reqId !== patientRequestRef.current) return
             setPatientData(data)
 
             if (attachRes.ok) {
                 const attachData = await attachRes.json()
-                setPatientAttachments(Array.isArray(attachData.attachments) ? attachData.attachments : [])
-                setPatientAttachmentsError('')
+                if (reqId === patientRequestRef.current) {
+                    setPatientAttachments(Array.isArray(attachData.attachments) ? attachData.attachments : [])
+                    setPatientAttachmentsError('')
+                }
             } else {
-                setPatientAttachments([])
-                setPatientAttachmentsError(
-                    await readApiError(attachRes, 'Could not load patient imaging / reports.')
-                )
+                if (reqId === patientRequestRef.current) {
+                    setPatientAttachments([])
+                    setPatientAttachmentsError(
+                        await readApiError(attachRes, 'Could not load patient imaging / reports.')
+                    )
+                }
             }
         } catch (err) {
-            console.error('Failed to load patient:', err)
-            setPatientAttachments([])
+            if (reqId === patientRequestRef.current) {
+                console.error('Failed to load patient:', err)
+                setPatientAttachments([])
+            }
         } finally {
-            setPatientAttachmentsLoading(false)
+            if (reqId === patientRequestRef.current) {
+                setPatientAttachmentsLoading(false)
+            }
         }
     }
 
@@ -741,8 +772,11 @@ export default function ClinicianDashboard() {
                             }}
                         >
                             <option value="">Select Patient…</option>
-                            {SAMPLE_PATIENTS.map(p => (
-                                <option key={p} value={p}>Patient {p}</option>
+                            {(patientsList.length > 0
+                                ? patientsList
+                                : SAMPLE_PATIENTS.map(p => ({ patient_id: p, label: `Patient ${p}` }))
+                            ).map(p => (
+                                <option key={p.patient_id} value={p.patient_id}>{p.label}</option>
                             ))}
                         </select>
 
