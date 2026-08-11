@@ -52,7 +52,14 @@ SIZES = {
 # Values are the exact Kaggle disease name stored in Neo4j.
 _DIAGNOSIS_ALIASES = {
     # Cardiovascular / cerebrovascular
+    "heart hemorrhage":                 "Heart Hemorrhage",
+    "cardiac hemorrhage":               "Heart Hemorrhage",
+    "hemopericardium":                  "Heart Hemorrhage",
+    "pericardial hemorrhage":           "Heart Hemorrhage",
+    "cardiac tamponade":                "Heart Hemorrhage",
+    "pericardial effusion":             "Heart Hemorrhage",
     "intracerebral hemorrhage":         "Paralysis (brain hemorrhage)",
+    "intracranial hemorrhage":          "Paralysis (brain hemorrhage)",
     "brain hemorrhage":                 "Paralysis (brain hemorrhage)",
     "cerebral hemorrhage":              "Paralysis (brain hemorrhage)",
     "hemorrhagic stroke":               "Paralysis (brain hemorrhage)",
@@ -60,6 +67,8 @@ _DIAGNOSIS_ALIASES = {
     "subdural hemorrhage":              "Paralysis (brain hemorrhage)",
     "subdural hematoma":                "Paralysis (brain hemorrhage)",
     "traumatic subdural":               "Paralysis (brain hemorrhage)",
+    "head bleed":                       "Paralysis (brain hemorrhage)",
+    "brain bleed":                      "Paralysis (brain hemorrhage)",
     "myocardial infarction":            "Heart attack",
     "nstemi":                           "Heart attack",
     "stemi":                            "Heart attack",
@@ -70,8 +79,9 @@ _DIAGNOSIS_ALIASES = {
     "st elevation myocardial infarction": "Heart attack",
     "mi":                               "Heart attack",
     "acute coronary syndrome":          "Heart attack",
-    "heart failure":                    "Heart attack",
-    "congestive heart failure":         "Heart attack",
+    "coronary artery disease":          "Heart attack",
+    "heart failure":                    "Heart failure",
+    "congestive heart failure":         "Heart failure",
     "cardiac arrest":                   "Heart attack",
     "atrial fibrillation":              "Heart attack",
     "atrial flutter":                   "Heart attack",
@@ -232,12 +242,13 @@ class GraphVisualizer:
     def close(self):
         self.driver.close()
 
-    def _all_disease_names(self, session) -> list:
+    def _all_disease_data(self, session) -> tuple:
         if not hasattr(self, "_disease_name_cache"):
-            rows = session.run("MATCH (d:Disease) RETURN d.name AS name").data()
+            rows = session.run("MATCH (d:Disease) RETURN d.name AS name, d.cui AS cui").data()
             self._disease_name_cache = [r["name"] for r in rows if r.get("name")]
-            print(f"📚 Cached {len(self._disease_name_cache)} Disease names from Neo4j")
-        return self._disease_name_cache
+            self._disease_cui_map = {r["cui"]: r["name"] for r in rows if r.get("cui") and r.get("name")}
+            print(f"[GraphVisualizer] Cached {len(self._disease_name_cache)} Disease names ({len(self._disease_cui_map)} CUIs) from Neo4j")
+        return self._disease_name_cache, self._disease_cui_map
 
     def get_graph_json(self, search_term: str, patient_id: str = None) -> dict:
         """
@@ -247,7 +258,7 @@ class GraphVisualizer:
         if not search_term or len(search_term.strip()) < 2:
             return {"nodes": [], "edges": [], "stats": {}}
 
-        print(f"🔎 Graph Search: '{search_term}' (Patient: {patient_id})")
+        print(f"[GraphVisualizer] Graph Search: '{search_term}' (Patient: {patient_id})")
 
         nodes = {}   # id -> node dict
         edges = []   # list of edge dicts
@@ -273,7 +284,7 @@ class GraphVisualizer:
         """
 
         with self.driver.session() as session:
-            db_names = self._all_disease_names(session)
+            db_names, cui_map = self._all_disease_data(session)
             db_names_lower = {n.lower(): n for n in db_names}
             s_low = search_term.strip().lower()
 
@@ -283,31 +294,44 @@ class GraphVisualizer:
             if s_low in db_names_lower:
                 candidates.append(db_names_lower[s_low])
 
-            # Strategy 2: alias resolution (run before loose DB substring match
-            # so curated clinical aliases beat coincidental letter overlaps)
+            # Strategy 2: alias resolution (run before loose DB substring match)
             resolved = _resolve_search_term(search_term)
             if resolved and resolved.lower() in db_names_lower:
                 canonical = db_names_lower[resolved.lower()]
                 if canonical not in candidates:
                     candidates.append(canonical)
 
-            # Strategy 3: substring match in either direction against DB names
+            # Strategy 3: Dynamic UMLS CUI / Ontology Resolution
+            try:
+                from src.umls_client import UMLSClient
+                umls = UMLSClient()
+                cui_res = umls.resolve_concept(search_term, cui_map)
+                if cui_res:
+                    cui, matched_name = cui_res
+                    if matched_name in db_names and matched_name not in candidates:
+                        candidates.append(matched_name)
+                    elif matched_name.lower() in db_names_lower and db_names_lower[matched_name.lower()] not in candidates:
+                        candidates.append(db_names_lower[matched_name.lower()])
+            except Exception as e:
+                pass
+
+            # Strategy 4: substring match in either direction against DB names
             for low, original in db_names_lower.items():
                 if low in s_low or s_low in low:
                     if original not in candidates:
                         candidates.append(original)
 
-            # Strategy 4: token fallback — match each significant word against DB names
+            # Strategy 5: token fallback — match each significant word against DB names
             if not candidates:
                 for word in [w for w in s_low.split() if len(w) > 3]:
                     for low, original in db_names_lower.items():
                         if word in low and original not in candidates:
                             candidates.append(original)
 
-            print(f"🔎 Graph Search: '{search_term}' → candidates={candidates[:3]}")
+            print(f"[GraphVisualizer] Candidates for '{search_term}': {candidates[:3]}")
 
             if not candidates:
-                print(f"   ⚠ No DB match. Available names sample: {db_names[:5]}")
+                print(f"   [GraphVisualizer] No DB match. Available names sample: {db_names[:5]}")
                 return {"nodes": [], "edges": [], "stats": {}}
 
             result = session.run(query, term=candidates[0]).single()
@@ -474,7 +498,7 @@ class GraphVisualizer:
             "contraindications": len([e for e in edges if "CONTRAINDICATED" in e.get("label", "")]),
         }
 
-        print(f"  ✓ Graph: {len(nodes)} nodes, {len(edges)} edges "
+        print(f"  * Graph: {len(nodes)} nodes, {len(edges)} edges "
               f"({stats['drugs']} drugs, {stats['symptoms']} symptoms, "
               f"{stats['precautions']} precautions)")
 

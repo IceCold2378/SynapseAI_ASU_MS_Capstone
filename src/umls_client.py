@@ -49,30 +49,49 @@ class UMLSClient:
             
         return None
 
-    @lru_cache(maxsize=128)
-    def get_definitions(self, cui: str) -> List[str]:
+    @lru_cache(maxsize=256)
+    def get_synonyms(self, cui: str) -> List[str]:
         """
-        Get definitions for a given CUI.
+        Get atom synonym terms for a given CUI from standard vocabularies.
         """
-        endpoint = f"{self.BASE_URL}/content/{self.version}/CUI/{cui}/definitions"
+        endpoint = f"{self.BASE_URL}/content/{self.version}/CUI/{cui}/atoms"
         params = {
-            'apiKey': self.api_key
+            'apiKey': self.api_key,
+            'sabs': 'SNOMEDCT_US,MSH,ICD10CM,MTH',
+            'pageSize': 25,
         }
-        
         try:
-            response = requests.get(endpoint, params=params, verify=get_ssl_cert_path() or True)
-            response.raise_for_status()
-            data = response.json()
-            
-            results = data.get('result', [])
-            return [defn.get('value') for defn in results if defn.get('value')]
+            response = requests.get(endpoint, params=params, verify=get_ssl_cert_path() or True, timeout=6)
+            if response.status_code == 200:
+                data = response.json()
+                results = data.get('result', [])
+                synonyms = []
+                seen = set()
+                for item in results:
+                    name = item.get('name')
+                    if name and name.lower() not in seen:
+                        seen.add(name.lower())
+                        synonyms.append(name)
+                return synonyms
         except Exception as e:
-            print(f"Error fetching definitions for CUI '{cui}': {e}")
-            
+            print(f"[UMLS Error] Synonyms for '{cui}': {e}")
         return []
 
+    def resolve_concept(self, term: str, known_cui_map: Optional[dict] = None) -> Optional[Tuple[str, str]]:
+        """
+        Resolve any arbitrary clinical phrase to its standard CUI and canonical name.
+        Optionally matches against a known CUI map (e.g. {cui: disease_name}).
+        """
+        cui_res = self.get_cui(term)
+        if not cui_res:
+            return None
+        cui, umls_name = cui_res
+        if known_cui_map and cui in known_cui_map:
+            return cui, known_cui_map[cui]
+        return cui, umls_name
+
+
 if __name__ == "__main__":
-    # Test script
     client = UMLSClient()
     term = "Diabetes"
     print(f"Searching for term: {term}")
@@ -80,9 +99,7 @@ if __name__ == "__main__":
     if result:
         cui, name = result
         print(f"Found: CUI={cui}, Name={name}")
-        definitions = client.get_definitions(cui)
-        print(f"Definitions for {cui}:")
-        for i, d in enumerate(definitions, 1):
-            print(f"{i}. {d[:100]}...")
+        synonyms = client.get_synonyms(cui)
+        print(f"Synonyms: {synonyms[:5]}")
     else:
         print("No results found.")
