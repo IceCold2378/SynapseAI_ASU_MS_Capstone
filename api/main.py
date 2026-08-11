@@ -40,7 +40,7 @@ import traceback
 from src.vision_agent import get_vision_cache_stats, clear_vision_cache
 from src.graph_visualizer import get_graph_json
 from src.subfigure_detector import detect_compound_figure, split_compound_figure
-from src.patient_context_tool import get_patient_data_json
+from src.patient_context_tool import get_patient_data_json, ensure_database_initialized, list_all_patient_summaries
 from src.patient_report_context import (
     load_attachment_sidecar,
     process_attachment_report,
@@ -98,6 +98,7 @@ def _ensure_dirs():
     if not os.path.exists(PATIENT_FILES_REGISTRY):
         with open(PATIENT_FILES_REGISTRY, "w") as f:
             json.dump([], f)
+    ensure_database_initialized()
 
 # Serve uploaded images so they're accessible by URL in session history
 _ensure_dirs()
@@ -907,6 +908,18 @@ async def soap_note(request: SOAPRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@app.get("/patients")
+async def list_patients():
+    """
+    Get a list of all available patients with summary metadata.
+    """
+    try:
+        patients = await asyncio.to_thread(list_all_patient_summaries)
+        return {"patients": patients}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 @app.get("/patient/{patient_id}")
 async def get_patient(patient_id: str):
     """
@@ -1026,13 +1039,20 @@ def _get_graph_data(search_term: str, patient_id: str = None) -> dict:
 
 
 @app.get("/graph")
-async def get_graph(search_term: str = Query(..., min_length=2), patient_id: str = None):
+async def get_graph(
+    search_term: Optional[str] = Query(None),
+    query: Optional[str] = Query(None),
+    patient_id: Optional[str] = None
+):
     """
-    Get knowledge graph data for a search term.
+    Get knowledge graph data for a search term or query.
     Returns nodes and edges as plain JSON for frontend rendering.
     """
+    term = search_term or query
+    if not term or len(term.strip()) < 2:
+        raise HTTPException(status_code=400, detail="Parameter 'search_term' or 'query' is required with min length 2.")
     try:
-        data = await asyncio.to_thread(_get_graph_data, search_term, patient_id)
+        data = await asyncio.to_thread(_get_graph_data, term.strip(), patient_id)
         return data
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))

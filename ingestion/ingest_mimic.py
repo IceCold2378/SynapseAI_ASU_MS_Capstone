@@ -10,8 +10,10 @@ import sqlite3
 import os
 
 # Configuration
-DATA_DIR = "./archive 2"
-DB_PATH = "./mimic_demo.db"
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+_PROJECT_ROOT = os.path.dirname(_SCRIPT_DIR)
+DATA_DIR = os.path.join(_PROJECT_ROOT, "archive 2")
+DB_PATH = os.path.join(_PROJECT_ROOT, "data", "mimic_demo.db")
 
 # List of MIMIC CSV files to ingest
 CSV_FILES = [
