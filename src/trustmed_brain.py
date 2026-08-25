@@ -54,20 +54,20 @@ NEO4J_USERNAME = os.getenv("NEO4J_USERNAME", "neo4j")
 NEO4J_PASSWORD = os.getenv("NEO4J_PASSWORD")
 
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
-DEFAULT_OPENROUTER_MODEL = "nvidia/nemotron-3-nano-30b-a3b:free"
+DEFAULT_OPENROUTER_MODEL = "nvidia/nemotron-3.5-lightning:free"
 OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL") or DEFAULT_OPENROUTER_MODEL
 
 # Safety Critic: MUST be a DIFFERENT model from the synthesizer to avoid self-grading
 # Using a different architecture ensures genuinely independent review
 SAFETY_CRITIC_MODEL = os.getenv(
     "SAFETY_CRITIC_MODEL",
-    "google/gemma-3n-e4b-it:free"  # Different architecture from synthesizer
+    "nvidia/nemotron-3-ultra-550b-a55b:free"  # Different architecture from synthesizer
 )
 # Fallback models when primary safety critic is rate-limited (429)
 SAFETY_CRITIC_FALLBACKS = [
-    "google/gemma-3-4b-it:free",
-    "meta-llama/llama-3.1-8b-instruct:free",
-    "mistralai/mistral-small-3.1-24b-instruct:free",
+    "google/gemma-4-31b-it:free",
+    "google/gemma-4-26b-a4b-it:free",
+    "poolside/laguna-s-2.1:free",
 ]
 SAFETY_CRITIC_TEMPERATURE = 0.3  # Slightly higher than synth (0.1) for broader scrutiny
 
@@ -2176,7 +2176,7 @@ def generate_soap_note(history: list, patient_context: str, vision_context: str 
     try:
         raw = _invoke_with_retry(
             _make_soap_llm, prompt, max_retries=3,
-            models=["nvidia/nemotron-3-nano-30b-a3b:free"]
+            models=[OPENROUTER_MODEL, "nvidia/nemotron-3.5-lightning:free", "nvidia/nemotron-3-ultra-550b-a55b:free"]
         ).strip()
     except Exception as e:
         return {"error": f"LLM call failed after retries: {e}"}
